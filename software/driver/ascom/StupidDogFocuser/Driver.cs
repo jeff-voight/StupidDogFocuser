@@ -164,7 +164,10 @@ namespace ASCOM.StupidDog
             // consider only showing the setup dialog if not connected
             // or call a different dialog if connected
             if (IsConnected)
+            {
                 System.Windows.Forms.MessageBox.Show("Already connected, just press OK");
+                return;
+            }
 
             using (SetupDialogForm F = new SetupDialogForm())
             {
@@ -248,24 +251,31 @@ namespace ASCOM.StupidDog
                     connectedState = true;
                     LogMessage("Connected Set", "Connecting to port {0}", comPort);
                     objSerial = new ASCOM.Utilities.Serial();
-                    objSerial.Port = int.Parse(comPort.Substring(3));
+                    objSerial.Port = ParseComPortNumber(comPort);
 
                     objSerial.Speed = ASCOM.Utilities.SerialSpeed.ps115200;
                     objSerial.Connected = true;
 
-                    String s = objSerial.ReceiveTerminated(TERMINATOR);
-                    tl.LogMessage("Starting with ", s);
+                    // Ask the firmware for its version instead of passively waiting for
+                    // unsolicited data: only a board reset generates one, so a passive
+                    // read would block forever against an already-running controller.
+                    String s = CommandString("VE", true);
+                    tl.LogMessage("Connected", "Firmware version {0}", s);
                 }
                 else
                 {
                     if (connectedState)
                     {
-                        String s = CommandString("HA", true); ;
+                        String s = CommandString("HA", true);
                         tl.LogMessage("Halt", s);
                     }
                     connectedState = false;
                     LogMessage("Connected Set", "Disconnecting from port {0}", comPort);
-                    // TODO disconnect from the device
+                    if (objSerial != null)
+                    {
+                        objSerial.Connected = false;
+                        objSerial = null;
+                    }
                 }
             }
         }
@@ -344,9 +354,8 @@ namespace ASCOM.StupidDog
         {
             tl.LogMessage("HALT!", true.ToString());
             String s = CommandString("HA", true);
-            tl.LogMessage("Received message", s);
             tl.LogMessage("Halt", s);
-            focuserPosition = int.Parse(s);
+            focuserPosition = int.Parse(s, CultureInfo.InvariantCulture);
         }
 
         public bool IsMoving
@@ -395,9 +404,10 @@ namespace ASCOM.StupidDog
         public void Move(int newPosition)
         {
             tl.LogMessage("Move", newPosition.ToString());
-            String s = CommandString("AM" + Position, true);
-            focuserPosition = Position; // Set the focuser position
-            tl.LogMessage("Moved (to)", Position.ToString());
+            String s = CommandString("AM" + newPosition.ToString(CultureInfo.InvariantCulture), true);
+            tl.LogMessage("Move command sent, device reports", s);
+            focuserPosition = newPosition;
+            tl.LogMessage("Moved (to)", focuserPosition.ToString());
         }
 
         public int Position
@@ -407,7 +417,7 @@ namespace ASCOM.StupidDog
                 tl.LogMessage("Retrieving Position.", true.ToString());
                 String s = CommandString("GP", true);
                 tl.LogMessage("Retrived:", s);
-                focuserPosition = int.Parse(s);
+                focuserPosition = int.Parse(s, CultureInfo.InvariantCulture);
                 tl.LogMessage("Position", focuserPosition.ToString());
 
                 return focuserPosition; // Return the focuser position            }
@@ -452,7 +462,12 @@ namespace ASCOM.StupidDog
             {
                 String s = CommandString("GT", true);
                 tl.LogMessage("Temperature Get", s);
-                return double.Parse(s);
+                // The firmware replies "F" (false response) when the DHT read fails.
+                if (s == "F" || s == null || s.Trim() == "")
+                {
+                    throw new ASCOM.PropertyNotImplementedException("Temperature", false);
+                }
+                return double.Parse(s, CultureInfo.InvariantCulture);
             }
         }
 
@@ -461,6 +476,29 @@ namespace ASCOM.StupidDog
         #region Private properties and methods
         // here are some useful properties and methods that can be used as required
         // to help with driver development
+
+        /// <summary>
+        /// Parse a user-supplied port name ("COM3", "com3", or "3") into the
+        /// numeric COM port number expected by the ASCOM serial utilities.
+        /// </summary>
+        private static int ParseComPortNumber(string port)
+        {
+            if (string.IsNullOrWhiteSpace(port))
+            {
+                throw new ArgumentException("No COM port selected.", nameof(port));
+            }
+            port = port.Trim();
+            if (port.StartsWith("COM", StringComparison.OrdinalIgnoreCase))
+            {
+                port = port.Substring(3);
+            }
+            int portNumber;
+            if (!int.TryParse(port, NumberStyles.Integer, CultureInfo.InvariantCulture, out portNumber))
+            {
+                throw new ArgumentException("Invalid COM port: " + port, nameof(port));
+            }
+            return portNumber;
+        }
 
         #region ASCOM Registration
 

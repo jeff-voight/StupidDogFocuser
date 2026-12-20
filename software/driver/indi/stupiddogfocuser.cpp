@@ -27,9 +27,6 @@
 #include <termios.h>
 #include <unistd.h>
 
-#define FOCUSER_MAX_CMD  9
-#define FOCUSER_TIMEOUT  3
-
 #define SETTINGS_TAB "Settings"
 
 static std::unique_ptr<StupidDogFocuser> stupidDogFocuser(new StupidDogFocuser());
@@ -123,12 +120,12 @@ bool StupidDogFocuser::initProperties() {
     FocusMaxPosN[0].min = 0.0;
     FocusMaxPosN[0].max = 999999999.0;
     //FocusMaxPosN[0].step = 1000.0;
-    FocusMaxPosN[0].value = 1080000.0;
+    FocusMaxPosN[0].value = 108000.0;
     
     IDSetNumber(&FocusAbsPosNP, nullptr);
     IDSetNumber(&FocusRelPosNP, nullptr);
     IDSetNumber(&FocusMaxPosNP, nullptr);
-    simulatedTemperature = 600.0;
+    simulatedTemperature = 20.0;
     simulatedPosition = 20000;
 
 
@@ -216,7 +213,7 @@ int StupidDogFocuser::sendCommand(char * cmd, char * reply) {
         tty_error_msg(rc, errstr, MAXRBUF);
         LOGF_ERROR("SERIAL READ ERROR: %s. '%s' didn't end with !.", errstr, responseBuffer);
         //tcflush(PortFD, TCIOFLUSH); // TODO: Remove this flush
-        return false;
+        return -1;
     }
 
     char *bangPosit = strchr(responseBuffer, '!');
@@ -303,12 +300,17 @@ int StupidDogFocuser::readFocuserTemperature() {
     if ((focuser_rc = sendCommand(focuser_cmd, focuser_reply)) < 0)
         return focuser_rc;
 
+    // Firmware answers "F" when the DHT read fails or no sensor is present.
+    if (strcmp(focuser_reply, FALSE_RESPONSE) == 0) {
+        LOG_ERROR("Focuser reports no temperature reading.");
+        return -1;
+    }
 
     if (sscanf(focuser_reply, FLOAT_RESPONSE, &temp) < 1)
         return -1;
 
     TemperatureN[0].value = (double) temp;
-    LOGF_DEBUG("Temperature: %d", temp);
+    LOGF_DEBUG("Temperature: %f", (double) temp);
 
     return 0;
 }
@@ -451,10 +453,11 @@ bool StupidDogFocuser::SyncFocuser(uint32_t ticks) {
     if ((ret_read_tmp = sendCommand(focuser_cmd, focuser_reply)) < 0)
         return false;
 
-
-    if (sscanf(focuser_reply, SIGNED_RESPONSE, &ticks) < 1)
+    long synced = 0;
+    if (sscanf(focuser_reply, SIGNED_RESPONSE, &synced) < 1)
         return false;
 
+    ticks = (uint32_t) synced;
     FocusAbsPosN[0].value = ticks;
 
     return true;
@@ -639,7 +642,7 @@ void StupidDogFocuser::GetFocusParams() {
 //    }
 //
 //    MicrostepModeSP.s = IPS_OK;
-    IDSetSwitch(&MicrostepModeSP, nullptr);
+//    IDSetSwitch(&MicrostepModeSP, nullptr);
     
     FocusAbortSP.s = IPS_OK;
     IDSetSwitch(&FocusAbortSP, nullptr);
@@ -655,7 +658,7 @@ IPState StupidDogFocuser::MoveAbsFocuser(uint32_t targetTicks) {
         return IPS_ALERT;
     }
 
-    if (ret = sendFocuserPositionAbsolute(targetTicks) < 0) {
+    if ((ret = sendFocuserPositionAbsolute(targetTicks)) < 0) {
         LOGF_ERROR("Sending the absolute movement failed %3d", ret);
         return IPS_ALERT;
     }
@@ -673,10 +676,16 @@ IPState StupidDogFocuser::MoveRelFocuser(FocusDirection dir, uint32_t ticks) {
 bool StupidDogFocuser::AbortFocuser() {
     LOG_INFO("Aborting focuser!");
 
-    int nbytes_written;
-    const char *buf = "<HA>\r";
+    char focuser_cmd[MAX_BUFFER];
+    char focuser_reply[MAX_BUFFER];
 
-    return tty_write(PortFD, buf, strlen(buf), &nbytes_written) == TTY_OK;
+    strncpy(focuser_cmd, HALT, MAX_BUFFER);
+
+    // Halt expects no meaningful reply; we just verify the write reached the device.
+    if (sendCommand(focuser_cmd, focuser_reply) < 0)
+        return false;
+
+    return true;
 }
 
 void StupidDogFocuser::TimerHit() {

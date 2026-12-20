@@ -73,7 +73,7 @@
 // If LIMIT_SWITCH is defined, we'll enable the homing mechanism source code
 #define LIMIT_SWITCH
 
-int16_t encoderPosition = 0; // Set to be incorrect on purpose so that it gets updated in setup.
+long encoderPosition = 0; // Synced to the encoder's actual position in initializeEncoder()
 uint32_t startingMotorPosition = 10800; // 10800 is 2 full turns of a 17:1 geared 200 step stepper
 
 // speed needs to map to 255 being the max
@@ -82,7 +82,7 @@ uint32_t startingMotorPosition = 10800; // 10800 is 2 full turns of a 17:1 geare
  * if you switch to 1/2 stepping and so on. But, the bottom line is that's probably a bit fast
  * for a focuser that ends up measured in tens of microns. You probably want to keep it below the
  * maximum. Also, keep in mind that every loop needs to potentially interpret a bunch of commands
- * from the driver software. If you're stepping at the max speed, you'll end up missing s55555555555555555555555555555teps
+ * from the driver software. If you're stepping at the max speed, you'll end up missing steps
  * if you have to pull a bunch of serial data. Think of 1500 as the very very outside of single-
  * stepping speeds and 3000 for halfstepping. The only time that speed could be important on this
  * is if you have miles to go to reach the limit switch.
@@ -97,6 +97,11 @@ bool reversed = false;
 
 uint32_t highLimit = 108000; // 20 turns of a 17:1, somewhat less for 1/16th microstep
 uint32_t targetPosition = 0;
+
+// Cached temperature so GT commands don't block the loop (and stall the stepper) on every read.
+// DHT11 sensors only allow one read per ~1-2 seconds anyway.
+float cachedTemperature = NAN;
+uint32_t lastTemperatureRead = 0;
 char buffer[BUFFER_SIZE];
 char commandLine[BUFFER_SIZE];
 bool newData = false;
@@ -115,7 +120,7 @@ void setup() {
   output(VERSION);
 }
 
-void output(String text) {
+void output(const String& text) {
   Serial.print(text);
   Serial.println("!");
 }
@@ -148,7 +153,7 @@ void loop() {
 void interpretSerial() {
   if (newData) {
     long myLong = 0;
-    double myDouble = 0.0;
+    unsigned int myUint = 0;
 
     strcpy(buffer, "              "); // There has to be a better way. I don't know why this doesn't get reset.
 
@@ -176,7 +181,7 @@ void interpretSerial() {
     }
 
     else if (strcmp(commandLine, GET_VERSION) == 0) {
-      sprintf(buffer, VERSION);
+      strcpy(buffer, VERSION);
     }
 
     else if (strcmp(commandLine, GET_MICROSTEP) == 0) {
@@ -192,11 +197,23 @@ void interpretSerial() {
     }
 
     else if (strcmp(commandLine, GET_TEMPERATURE) == 0) {
-      // because of some kind of Arduino bullshit, %f doesn't work the way it's supposed to
-      float realTemperature=dht.readTemperature() + TEMP_DEV;
-      int8_t intPortion = (int)realTemperature;
-      uint8_t floatPortion = abs((int)((realTemperature - intPortion) * 100));
-      sprintf(buffer, "%d.%02d", intPortion, floatPortion);
+      // because of some kind of Arduino bullshit, %f doesn't work the way it's supposed to.
+      // Format the number by hand instead, and cache the sensor read (it blocks for tens of
+      // milliseconds and DHT11s only tolerate ~1 read/second).
+      float realTemperature = readTemperatureCached();
+      if (isnan(realTemperature)) {
+        strcpy(buffer, FALSE_RESPONSE); // Sensor failed; tell the driver so it can report an error
+      } else {
+        bool negative = realTemperature < 0;
+        float magnitude = negative ? -realTemperature : realTemperature;
+        uint16_t intPortion = (uint16_t)magnitude;
+        uint16_t floatPortion = (uint16_t)((magnitude - intPortion) * 100 + 0.5);
+        if (floatPortion >= 100) { // Rounding carried into the integer portion
+          floatPortion -= 100;
+          intPortion++;
+        }
+        sprintf(buffer, "%s%u.%02u", negative ? "-" : "", intPortion, floatPortion);
+      }
     }
 
     else if (strcmp(commandLine, GET_POSITION) == 0) {
@@ -229,15 +246,19 @@ void interpretSerial() {
     }
 
     else if (sscanf(commandLine, SYNC_MOTOR, &myLong) == 1) {
-      uint32_t newPosition =  myLong * (reversed ? -1 : 1);
-      if (newPosition <= highLimit)
-        stepper.setCurrentPosition(myLong);
+      // Do the math in signed space so negative/reversed positions can't wrap around,
+      // and sync to the same value we validated (not the raw, unreversed input).
+      long newPosition = myLong * (reversed ? -1 : 1);
+      if (newPosition >= 0 && (uint32_t)newPosition <= highLimit) {
+        stepper.setCurrentPosition(newPosition);
+        targetPosition = newPosition;
+      }
       sprintf(buffer, LONG_RESPONSE, stepper.currentPosition());
     }
 
     else if (sscanf(commandLine, ABSOLUTE_MOVE, &myLong) == 1 ) {
-      uint32_t newPosition =  myLong * (reversed ? -1 : 1);
-      if (newPosition <= highLimit) {
+      long newPosition = myLong * (reversed ? -1 : 1);
+      if (newPosition >= 0 && (uint32_t)newPosition <= highLimit) {
         targetPosition = newPosition;
         stepper.moveTo(targetPosition);
       }
@@ -245,16 +266,16 @@ void interpretSerial() {
     }
 
     else if (sscanf(commandLine, RELATIVE_MOVE, &myLong) == 1 ) {
-      uint32_t newPosition = targetPosition + myLong * (reversed ? -1 : 1);
-      if (newPosition <= highLimit) {
+      long newPosition = (long)targetPosition + myLong * (reversed ? -1 : 1);
+      if (newPosition >= 0 && (uint32_t)newPosition <= highLimit) {
         targetPosition = newPosition;
         stepper.moveTo(targetPosition);
       }
       sprintf(buffer, LONG_RESPONSE, stepper.currentPosition());
     }
 
-    else if (sscanf(commandLine, SET_SPEED, &myLong) == 1 ) {
-      if (myLong <= 255 ) {
+    else if (sscanf(commandLine, SET_SPEED, &myUint) == 1 ) {
+      if (myUint >= 1 && myUint <= 255 ) {
         indiSpeed = myLong;
         stepperSpeed = map(indiSpeed, 1, 255, 1, maxStepperSpeed);
         stepper.setMaxSpeed(stepperSpeed);
@@ -262,13 +283,13 @@ void interpretSerial() {
       sprintf(buffer, UNSIGNED_RESPONSE, indiSpeed);
     }
 
-    else if (sscanf(commandLine, SET_MICROSTEP, &myLong) == 1 ) {
-      setMicrostep((int)myLong);
+    else if (sscanf(commandLine, SET_MICROSTEP, &myUint) == 1 ) {
+      setMicrostep((int)myUint);
       sprintf(buffer, UNSIGNED_RESPONSE, microstep);
     }
 
     else if (sscanf(commandLine, SET_HIGH_LIMIT, &myLong) == 1 ) {
-      if (myLong <= 999999999)
+      if (myLong >= 0 && myLong <= 999999999)
         highLimit = myLong;
       sprintf(buffer, LONG_RESPONSE, highLimit);
     }
@@ -282,6 +303,7 @@ void interpretSerial() {
 void readSerial() {
   static boolean recvInProgress = false;
   static byte ndx = 0;
+  static bool overflow = false; // Set if a frame is too long; the frame is then discarded
   char startMarker = '<';
   char endMarker = '>';
   char rc;
@@ -291,21 +313,33 @@ void readSerial() {
 
     if (recvInProgress) { // If we're already receiving, append
       if (rc != endMarker) { // Make sure it isn't the end marker
+        if (overflow) {
+          continue; // Frame already too long; keep draining it until the end marker
+        }
         commandLine[ndx] = rc;
         ndx++;
-        if (ndx >= BUFFER_SIZE) {
-          ndx = BUFFER_SIZE - 1; // keeps the buffer from overflowing
+        if (ndx >= BUFFER_SIZE - 1) {
+          overflow = true; // Don't silently truncate; discard overlong frames instead
         }
       } else {                   // If it is the end marker
-        commandLine[ndx] = '\0'; // terminate the string
-        recvInProgress = false;  // We're no longer receiving
-        ndx = 0;
-        newData = true;         // TADA
+        if (overflow) {
+          // Overlong frame: drop it rather than execute a garbled command
+          overflow = false;
+          recvInProgress = false;
+          ndx = 0;
+        } else {
+          commandLine[ndx] = '\0'; // terminate the string
+          recvInProgress = false;  // We're no longer receiving
+          ndx = 0;
+          newData = true;         // TADA
+        }
       }
     }
 
     else if (rc == startMarker) { // Look for the start marker
       recvInProgress = true;
+      overflow = false;
+      ndx = 0;
     }
   }
 }
@@ -318,7 +352,14 @@ void interpretEncoder() {
   long newEncoderPosition = encoder.read();
   if (newEncoderPosition != encoderPosition) {                  // If there's any change from the previous read,
     long encoderChange = (newEncoderPosition - encoderPosition) * getTurboMultiplier();  // determine the difference and multiply it by current turbo
-    stepper.moveTo(stepper.targetPosition() + encoderChange);  // set the new target
+    // Keep the module-level targetPosition in sync with encoder-driven moves (it's what
+    // relative moves and SYNC commands are computed from), and enforce the high limit here
+    // too, so turning the knob can't drive the motor past it.
+    long newTarget = (long)targetPosition + encoderChange;
+    if (newTarget < 0) newTarget = 0;
+    if ((uint32_t)newTarget > highLimit) newTarget = highLimit;
+    targetPosition = newTarget;
+    stepper.moveTo(targetPosition);  // set the new target
   }
   encoderPosition = newEncoderPosition;                       // reset the encoder status
 }
@@ -385,6 +426,7 @@ void setMicrostep(int ms) {
 */
 void initializeEncoder() {
   pinMode(TURBO_PIN, INPUT);
+  encoderPosition = encoder.read(); // Track the knob's real starting position instead of assuming 0
 }
 
 /*
@@ -393,4 +435,23 @@ void initializeEncoder() {
 void initializeDHT() {
   pinMode(DHT_PIN, INPUT_PULLUP);
   dht.begin();
+}
+
+/*
+   Return the last good temperature, reading the sensor at most about once per second.
+   Returns NAN if the sensor read fails, so the caller can report it instead of
+   blocking the loop (which would stall the stepper) on every GT command.
+*/
+float readTemperatureCached() {
+  uint32_t now = millis();
+  if (isnan(cachedTemperature) || now - lastTemperatureRead >= 2000) {
+    float reading = dht.readTemperature();
+    if (!isnan(reading)) {
+      cachedTemperature = reading;
+      lastTemperatureRead = now;
+    } else {
+      lastTemperatureRead = now; // Back off even on failure; the DHT11 needs a moment after a failed read
+    }
+  }
+  return cachedTemperature;
 }

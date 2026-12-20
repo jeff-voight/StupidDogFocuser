@@ -94,15 +94,7 @@ private:
     int readFocuserMicrostep();
     int readFocuserFirmware(char *_focuser_cmd, char *_focuser_reply);
     int sendFocuserPositionAbsolute(uint32_t newTarget);
-    int sendFocuserSyncPosition(const double *newPosition);
-    int sendFocuserSpeed(int *speed);
-    int sendFocuserMicrostep(int *microstep);
     int readFocuserMoving();
-    int sendFocuserEnable();
-    int sendFocuserDisable();
-    int sendFocuserHighLimit(double *highLimit);
-
-
 
     int timerID{ -1};
     double targetPos{ 0};
